@@ -8,12 +8,13 @@ Design
   * The README is a live terminal. One window (title bar, traffic lights) runs a
     shell session: it types `intro` at an even, human rhythm, Enter prints the
     output with a soft fade, a fresh prompt appears, it types `impact`, holds the
-    finished screen, then types `clear` and starts over. Characters wipe in as
-    the caret glides; the cursor blink breathes; everything is interpolated.
+    finished screen, then types `clear` and starts over. Characters fade in as
+    the caret glides and settles; the cursor blink breathes; every change eases.
     Reduced-motion visitors get one run that rests on the finished screen.
   * Behind the right half, rows of backend / infra / agent tokens and '..::--++'
-    ramps glide left to right, each at its own speed (faster rows are brighter):
-    born clear around the middle of the window, opaque by the right edge.
+    ramps glide left to right, fastest mid-stream (faster rows are brighter):
+    born clear around the middle of the window, opaque by the right edge. They
+    drift slowly on purpose: see flow.py for the frame-timing measurements.
   * Matte black and greys, one soft phosphor green for the prompt and cursor.
   * Type: Geist Mono + Geist Sans (SIL OFL, ../fonts), outlined to paths with
     real kerning by typeset.py, so every visitor sees exactly this typography.
@@ -137,15 +138,19 @@ GRAIN = ('<filter id="grain" x="0" y="0" width="100%" height="100%">'
 
 def panel(pid, w, h, r=RAD, glow=(.2, .05), grain=True):
     """Matte panel: base, soft top-left light, grain, hairline border. The animated
-    hero skips the grain: an image that animates is redrawn every frame."""
-    defs = (f'<clipPath id="{pid}c"><rect width="{n(w)}" height="{n(h)}" rx="{r}"/></clipPath>'
-            f'<radialGradient id="{pid}k" cx="{n(w * glow[0])}" cy="0" r="{n(max(w, h) * .8)}" '
-            f'gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#fff" stop-opacity="{glow[1]}"/>'
-            f'<stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>')
-    base = (f'<rect width="{n(w)}" height="{n(h)}" rx="{r}" fill="{BG}"/>'
-            f'<g clip-path="url(#{pid}c)"><rect width="{n(w)}" height="{n(h)}" fill="url(#{pid}k)"/>'
-            + (f'<rect width="{n(w)}" height="{n(h)}" filter="url(#grain)" opacity=".05"/>' if grain else "")
-            + '</g>')
+    hero skips the light and the grain: an image that animates is redrawn every
+    frame, and Safari paints gradients and filters on the CPU (~10 ms each)."""
+    defs = f'<clipPath id="{pid}c"><rect width="{n(w)}" height="{n(h)}" rx="{r}"/></clipPath>'
+    if glow:
+        defs += (f'<radialGradient id="{pid}k" cx="{n(w * glow[0])}" cy="0" r="{n(max(w, h) * .8)}" '
+                 f'gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#fff" stop-opacity="{glow[1]}"/>'
+                 f'<stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>')
+    base = f'<rect width="{n(w)}" height="{n(h)}" rx="{r}" fill="{BG}"/>'
+    if glow or grain:
+        base += (f'<g clip-path="url(#{pid}c)">'
+                 + (f'<rect width="{n(w)}" height="{n(h)}" fill="url(#{pid}k)"/>' if glow else "")
+                 + (f'<rect width="{n(w)}" height="{n(h)}" filter="url(#grain)" opacity=".05"/>' if grain else "")
+                 + '</g>')
     edge = (f'<rect x=".5" y=".5" width="{n(w - 1)}" height="{n(h - 1)}" rx="{r - .5}" fill="none" '
             f'stroke="#fff" stroke-opacity=".09"/>')
     return defs, base, edge
@@ -153,18 +158,24 @@ def panel(pid, w, h, r=RAD, glow=(.2, .05), grain=True):
 
 # ------------------------------------------------------------------ session
 # The terminal is a scripted shell session on one timeline. Every element owns a few
-# keyframe tracks (opacity, rise, clip width, caret x / y) that the browser
-# interpolates linearly, so every in-between frame is drawn: characters wipe in, the
-# caret glides, lines fade up, the cursor blink breathes.
+# keyframe tracks (opacity, rise, caret x / y), and every change eases on its own
+# curve, so every in-between frame is drawn: characters fade in as the caret glides
+# and settles, lines fade up and land softly, the cursor blink breathes.
+# Moves are short and eased and fades carry the rest: browsers sample an animated
+# SVG on a ~60 Hz timer that drifts against the display, and an opacity change looks
+# the same however it is sampled.
 #   loop: replays forever. The session ends by typing `clear`; the screen fades back
 #         to its first frame, so the seam is invisible.
 #   once: plays through and rests on the finished screen (prefers-reduced-motion).
 # Static attributes hold the finished screen, for renderers without SMIL.
-KEY_DT = (.07, .09)             # an even, human typing rhythm
-KEY_WIPE = .045                 # each character wipes in...
-CARET = .06                     # ...while the caret glides one cell right
-FADE_IN, FADE_OUT, RISE = .16, .18, 3.0
-BLINK_ON, BLINK_FADE, BLINK_OFF = .52, .16, .26
+KEY_DT = (.078, .094)           # an even typing rhythm
+KEY_FADE = .09                  # each character fades in...
+CARET = .075                    # ...as the caret glides one cell right and settles
+FADE_IN, RISE_T, FADE_OUT, RISE = .22, .3, .2, 4.0
+BLINK_ON, BLINK_FADE, BLINK_OFF = .5, .2, .24
+OUT = ".22 .61 .36 1"           # ease-out cubic: quick, then settles
+IO = ".37 0 .63 1"              # ease-in-out sine: breathing
+LIN = "0 0 1 1"
 
 
 def _kt(t, D):
@@ -172,38 +183,68 @@ def _kt(t, D):
 
 
 class Track:
-    """Keyframes of one numeric attribute, interpolated linearly between keys."""
+    """Keyframes of one numeric attribute; each change eases on its own spline."""
 
     def __init__(self, v0):
-        self.pts = [(0.0, v0)]
+        self.pts = [(0.0, v0, None)]            # (time, value, easing of the segment ending here)
 
     @property
     def v(self):
         return self.pts[-1][1]
 
-    def to(self, t, v, dur=0.0):
+    def to(self, t, v, dur=0.0, ease=OUT):
         """Hold the current value until t, then reach v after dur (0 = a jump)."""
         t = max(t, self.pts[-1][0])
         if v == self.v:
             return
-        self.pts.append((t, self.v))
-        self.pts.append((t + max(dur, .002), v))
+        self.pts.append((t, self.v, None))
+        self.pts.append((t + max(dur, .002), v, ease if dur > 0 else None))
 
     def animate(self, attr, D, mode, fmt=n, kind="animate"):
-        pts = [p for p in self.pts if p[0] < D - 1e-4] + [(D, self.v)]
+        pts = [p for p in self.pts if p[0] < D - 1e-4] + [(D, self.v, None)]
         if mode == "loop" and fmt(pts[-1][1]) != fmt(pts[0][1]):
             raise SystemExit(f"{attr}: the loop does not come back to its first value")
         keys = []
-        for t, v in pts:
+        for i, (t, v, e) in enumerate(pts):
             if keys and t <= keys[-1][0]:
                 t = keys[-1][0] + .0005
-            keys.append((min(t, D) if (t, v) != pts[-1] else D, v))
-        if len(keys) == 2 and fmt(keys[0][1]) == fmt(keys[1][1]):
+            keys.append((D if i == len(pts) - 1 else min(t, D), v, e))
+        if all(fmt(v) == fmt(keys[0][1]) for _, v, _ in keys):
             return ""                           # never changes
         timing = 'repeatCount="indefinite"' if mode == "loop" else 'fill="freeze"'
         extra = ' type="translate"' if kind == "animateTransform" else ""
-        return (f'<{kind} attributeName="{attr}"{extra} values="{";".join(fmt(v) for _, v in keys)}" '
-                f'keyTimes="{";".join(_kt(t, D) for t, _ in keys)}" dur="{D:.3f}s" {timing}/>')
+        eased = [e for _, _, e in keys[1:]]
+        spline = (f' calcMode="spline" keySplines="{";".join(e or LIN for e in eased)}"'
+                  if any(eased) else "")
+        return (f'<{kind} attributeName="{attr}"{extra} values="{";".join(fmt(v) for _, v, _ in keys)}" '
+                f'keyTimes="{";".join(_kt(t, D) for t, _, _ in keys)}"{spline} dur="{D:.3f}s" {timing}/>')
+
+    def shown(self, D, mode):
+        """visibility, switched off whenever the value rests at 0: browsers then skip the
+        element entirely instead of drawing it fully transparent."""
+        pts = [p for p in self.pts if p[0] < D - 1e-4] + [(D, self.v, None)]
+        vis = [(0.0, pts[0][1] > 0)]
+        for (t0, v0, _), (t1, v1, _) in zip(pts, pts[1:]):
+            on = v0 > 0 or v1 > 0               # visible across any segment that is not all 0
+            if on != vis[-1][1]:
+                vis.append((t0, on))
+        if len(vis) == 1:
+            return ""
+        if mode == "loop" and vis[-1][1] != vis[0][1]:
+            raise SystemExit("visibility: the loop does not come back to its first value")
+        timing = 'repeatCount="indefinite"' if mode == "loop" else 'fill="freeze"'
+        return (f'<animate attributeName="visibility" calcMode="discrete" '
+                f'values="{";".join("visible" if on else "hidden" for _, on in vis)}" '
+                f'keyTimes="{";".join(_kt(t, D) for t, _ in vis)}" dur="{D:.3f}s" {timing}/>')
+
+
+def fade(op, D, mode, strokes=False, hide=True):
+    """Fade a group by fill (and stroke) opacity, which every engine paints directly,
+    rather than group opacity, which Safari renders through an offscreen layer.
+    hide: also switch it off while it rests at 0 (worth it for whole lines)."""
+    return (op.animate("fill-opacity", D, mode)
+            + (op.animate("stroke-opacity", D, mode) if strokes else "")
+            + (op.shown(D, mode) if hide else ""))
 
 
 class Session:
@@ -211,7 +252,7 @@ class Session:
         self.t = 0.0
         self.rnd = random.Random(seed)
         self.items = []             # (svg, opacity, rise)
-        self.typed = []             # one per typed command
+        self.typed = []             # one per typed command: its characters
         self.cx, self.cy, self.cop = Track(0.0), Track(0.0), Track(1.0)
         self.marks = {}             # named moments, for tooling
 
@@ -219,42 +260,42 @@ class Session:
         self.marks[name] = round(self.t, 4)
 
     def home(self, x, y):
-        self.cx.pts, self.cy.pts = [(0.0, x)], [(0.0, y)]
+        self.cx.pts, self.cy.pts = [(0.0, x, None)], [(0.0, y, None)]
 
     def idle(self, d):
         """The caret breathes in place (fade out, fade in) and is solid by the end."""
         end, t = self.t + d, self.t
         while t + BLINK_ON + 2 * BLINK_FADE + BLINK_OFF <= end:
             t += BLINK_ON
-            self.cop.to(t, 0, BLINK_FADE)
+            self.cop.to(t, 0, BLINK_FADE, IO)
             t += BLINK_FADE + BLINK_OFF
-            self.cop.to(t, 1, BLINK_FADE)
+            self.cop.to(t, 1, BLINK_FADE, IO)
             t += BLINK_FADE
         self.t = end
 
-    def type(self, cid, inner, x, y, size, step, text, final=True):
-        """Even keystrokes: each character wipes in as the caret glides past it.
-        final=False: not on the finished screen (static width 0 for non-SMIL renderers)."""
-        full = len(text) * step + 6
-        width, op = Track(0.0), Track(1.0)
-        for i in range(len(text)):
+    def type(self, chars, x, step, final=True):
+        """Even keystrokes: each character fades in as the caret glides past it.
+        chars: one drawn glyph per character. final=False: not on the finished screen."""
+        out = []
+        for i, svg_ in enumerate(chars):
             if i:
                 self.t += self.rnd.uniform(*KEY_DT)
-            width.to(self.t, 2 + (i + 1) * step if i < len(text) - 1 else full, KEY_WIPE)
+            op = Track(0.0)
+            op.to(self.t, 1.0, KEY_FADE)
             self.cx.to(self.t, x + (i + 1) * step, CARET)
             self.cop.to(self.t, 1, .03)
-        self.typed.append(dict(cid=cid, inner=inner, width=width, op=op, final=final,
-                               rect=(x - 2, y - size * 1.05, full, size * 1.45)))
+            out.append((svg_, op))
+        self.typed.append(dict(chars=out, final=final))
 
     def enter(self, pause=.3):
         """Return. The caret leaves while the program prints."""
         self.t += pause
-        self.cop.to(self.t, 0, .08)
+        self.cop.to(self.t, 0, .1)
 
     def _show(self, svg_):
         op, rise = Track(0.0), Track(RISE)
         op.to(self.t, 1, FADE_IN)
-        rise.to(self.t, 0, FADE_IN)
+        rise.to(self.t, 0, RISE_T)
         self.items.append((svg_, op, rise))
 
     def print(self, svg_, gap=.018):
@@ -266,19 +307,18 @@ class Session:
         self._show(svg_)
         self.cx.to(self.t, x)                   # jump while hidden...
         self.cy.to(self.t, y)
-        self.cop.to(self.t + .05, 1, .12)       # ...then fade in on the new line
+        self.cop.to(self.t + .05, 1, .14)       # ...then fade in on the new line
         self.t += .17
 
     def clear(self, x, y):
         """`clear`: everything fades out and the caret is back at the top prompt."""
         t0 = self.t
         for _, op, rise in self.items:
-            op.to(t0, 0, FADE_OUT)
+            op.to(t0, 0, FADE_OUT, IO)
             rise.to(t0 + FADE_OUT, RISE)
         for tp in self.typed:
-            tp["op"].to(t0, 0, FADE_OUT)
-            tp["width"].to(t0 + FADE_OUT, 0.0)
-            tp["op"].to(t0 + FADE_OUT + .002, 1)     # unseen: its width is 0 by now
+            for _, op in tp["chars"]:
+                op.to(t0, 0, FADE_OUT, IO)
         t1 = t0 + FADE_OUT + .01
         self.cx.to(t1, x)
         self.cy.to(t1, y)
@@ -288,16 +328,13 @@ class Session:
     def render(self, mode, D, size, base, defs):
         body = []
         for svg_, op, rise in self.items:
-            body.append(f'<g>{op.animate("opacity", D, mode)}'
+            body.append(f'<g>{fade(op, D, mode, "stroke=" in svg_)}'
                         f'{rise.animate("transform", D, mode, lambda v: "0 " + n(v), "animateTransform")}'
                         f'{svg_}</g>')
         for tp in self.typed:
-            x, top, full, hgt = tp["rect"]
-            defs.append(f'<clipPath id="{tp["cid"]}"><rect x="{n(x)}" y="{n(top)}" '
-                        f'width="{n(full if tp["final"] else 0)}" '
-                        f'height="{n(hgt)}">{tp["width"].animate("width", D, mode)}</rect></clipPath>')
-            body.append(f'<g clip-path="url(#{tp["cid"]})">{tp["op"].animate("opacity", D, mode)}'
-                        f'{tp["inner"]}</g>')
+            static = "" if tp["final"] else ' fill-opacity="0"'
+            for svg_, op in tp["chars"]:
+                body.append(f'<g{static}>{fade(op, D, mode, hide=False)}{svg_}</g>')
         cw, chh, lift = adv(size) * .98, size * 1.2, size * .92
         bx, by = base
         body.append(
@@ -305,14 +342,14 @@ class Session:
             f'fill="{ACC}" fill-opacity=".9">'
             + self.cx.animate("x", D, mode)
             + self.cy.animate("y", D, mode, lambda v: n(v - lift))
-            + self.cop.animate("opacity", D, mode)
+            + self.cop.animate("fill-opacity", D, mode, lambda v: n(v * .9))
             + "</rect>")
         return "".join(body)
 
 
 # --------------------------------------------------------------------- hero
 def window_chrome(w, h, bar, title, tsize):
-    defs, base, edge = panel("w", w, h, glow=(.16, .045), grain=False)
+    defs, base, edge = panel("w", w, h, glow=None, grain=False)
     b = [base, f'<g clip-path="url(#wc)"><rect width="{n(w)}" height="{bar}" fill="{BAR}"/></g>',
          f'<path d="M0 {n(bar - .5)}H{n(w)}" stroke="#fff" stroke-opacity=".06"/>']
     dr, gap = (5.5, 19) if bar > 34 else (4.5, 15)
@@ -321,6 +358,11 @@ def window_chrome(w, h, bar, title, tsize):
     p, _ = mono(title, w / 2, bar / 2 + tsize * .36, tsize, INK3, anchor="middle")
     b.append(p)
     return defs, "".join(b), edge
+
+
+def keys(cmd, x, y, size):
+    """One drawn glyph per typed character, on the mono grid."""
+    return [mono(ch, x + i * adv(size), y, size, INK)[0] for i, ch in enumerate(cmd)]
 
 
 def prompt_parts(cmd):
@@ -353,7 +395,7 @@ def hero(compact=False, mode="loop"):
     sh.home(x1, y1)
     sh.idle(1.0)
     sh.mark("type1")
-    sh.type("ty1", mono("intro", x1, y1, ps, INK)[0], x1, y1, ps, pstep, "intro")
+    sh.type(keys("intro", x1, y1, ps), x1, pstep)
     sh.mark("typed1")
     sh.enter()
     sh.mark("enter1")
@@ -375,7 +417,7 @@ def hero(compact=False, mode="loop"):
     sh.mark("prompt2")
     sh.idle(1.3)
     sh.mark("type2")
-    sh.type("ty2", mono("impact", x2, y, ps, INK)[0], x2, y, ps, pstep, "impact")
+    sh.type(keys("impact", x2, y, ps), x2, pstep)
     sh.mark("typed2")
     sh.enter()
     sh.mark("enter2")
@@ -428,7 +470,7 @@ def hero(compact=False, mode="loop"):
     if mode == "loop":
         sh.idle(HOLD)
         sh.mark("type3")
-        sh.type("ty3", mono("clear", x3, y, ps, INK)[0], x3, y, ps, pstep, "clear", final=False)
+        sh.type(keys("clear", x3, y, ps), x3, pstep, final=False)
         sh.mark("typed3")
         sh.enter(.28)
         sh.clear(x1, y1)
@@ -442,12 +484,12 @@ def hero(compact=False, mode="loop"):
     h = round(y + (22 + BAND if compact else 30))
 
     # ---- backdrop: ASCII streams glide left to right, born clear mid-window and
-    # growing opaque toward the right edge
+    # growing opaque toward the right edge (slow enough that a timer hitch is < 1/4 px)
     if compact:      # phones: a band of its own under the last prompt, clear of all text
         y0b, y1b = y + 16, h - 3
         fd, fb = FL.streams("f", 0, y0b, w, y1b, 9.6, 4.8, 7.8,
                             w + 24, (y0b + y1b) / 2, w + 24 - 104, (y1b - y0b) / 2 + 26,
-                            speed=(11.0, 26.0))
+                            speed=(5.5, 11.0))
     else:
         fd, fb = FL.streams("f", 400, bar + 2, w, h - 2, 12.0, 6.0, 9.6,
                             w + 34, bar + (h - bar) / 2, w + 34 - 452, (h - bar) / 2 + 70)
