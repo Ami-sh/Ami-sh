@@ -15,8 +15,8 @@ Design
   * Behind the right half, rows of backend / infra / agent tokens and '..::--++'
     ramps glide left to right, fastest mid-stream (faster rows are brighter):
     born clear around the middle of the window, opaque by the right edge. They
-    drift slowly on purpose, and wake gently (fade in, ease up to speed) while
-    the page is still busy loading: see flow.py for the frame-timing measurements.
+    drift slowly on purpose, and start from rest, easing up to speed while the
+    page is still busy loading: see flow.py for the frame-timing measurements.
   * Matte black and greys, one soft phosphor green for the prompt and cursor.
   * Type: Geist Mono + Geist Sans (SIL OFL, ../fonts), outlined to paths with
     real kerning by typeset.py, so every visitor sees exactly this typography.
@@ -395,7 +395,7 @@ def hero(compact=False, mode="loop"):
     p1, x1 = runs(prompt_parts(""), pad, y1, ps)
     body.append(p1)                              # the top prompt never leaves the screen
     sh.home(x1, y1)
-    sh.idle(1.5)                                 # first key after GitHub's page-load stalls (~1.3 s)
+    sh.idle(1.0)
     sh.mark("type1")
     sh.type(keys("intro", x1, y1, ps), x1, pstep)
     sh.mark("typed1")
@@ -487,7 +487,7 @@ def hero(compact=False, mode="loop"):
 
     # ---- backdrop: ASCII streams glide left to right, born clear mid-window and
     # growing opaque toward the right edge (slow enough that a timer hitch is < 1/4 px);
-    # they fade in and ease up to speed while the page finishes loading
+    # they start from rest and ease up to speed while the page finishes loading
     if compact:      # phones: a band of its own under the last prompt, clear of all text
         y0b, y1b = y + 16, h - 3
         fd, fb = FL.streams("f", 0, y0b, w, y1b, 9.6, 4.8, 7.8,

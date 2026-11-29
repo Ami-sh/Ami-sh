@@ -13,14 +13,11 @@ Tuned for smoothness by measurement, not by eye:
   * That timer runs on the page's main thread, and its clock starts when the file
     loads, which is when the page is busiest: the hero's own first paint (~50 ms)
     and GitHub finishing its page (stalls of up to ~0.3 s within ~1.3 s of the
-    image loading, measured on a fast Mac). So the field stays dark for the first
-    1.2 s, then fades in while the rows ease up from rest to full speed over
-    4.5 s, with no jolt at either end: a stall in that window changes nothing you
-    can see. Later stalls (~50 ms, a few seconds in) still nudge the fastest rows
-    by under a pixel, as they would any animation on the page.
-  * The fade is each row's fill-opacity, on white text. A colour fade makes the
-    engines step their glyph contrast (visible 3-5% jumps), and group opacity
-    makes Safari paint through an offscreen layer (+6 ms a frame).
+    image loading, measured on a fast Mac). So the field is there from the first
+    frame but the rows start at rest and ease up to full speed over 3 s, with no
+    jolt at either end: a stall in that window moves them a fraction of a pixel
+    instead of several. Later stalls (~50 ms, a few seconds in) still nudge the
+    fastest rows by under a pixel, as they would any animation on the page.
   * Speeds follow a laminar profile, fastest mid-stream, so neighbouring rows slide
     past each other gently instead of shearing.
   * Rows stay real <text> in the visitor's monospace font: Chrome places glyphs to
@@ -39,8 +36,6 @@ TOKENS = [
 ]
 RAMPS = ["..::--++", ".::--++", "::--++", "-++-", "..::", "--++", ".:-+"]
 SPIN = ".5 0 .5 0"      # rest -> speed, with zero acceleration at both ends
-FADE = ".37 0 .63 1"    # ease-in-out sine
-LIN = "0 0 1 1"
 _x1, _y1, _x2, _y2 = map(float, SPIN.split())
 EXIT = (1 - _y2) / (1 - _x2)   # SPIN's slope at the end: the ramp covers v * spinup / EXIT
 
@@ -54,21 +49,20 @@ def _esc(s):
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _text(cells, y, attrs, inner=""):
+def _text(cells, y, attrs):
     """cells: [(x, glyph)] -> one <text> with an explicit x per glyph (exact grid)."""
     cells = [(x, g) for x, g in cells if g != " "]
     if not cells:
         return ""
-    return (f'<text x="{" ".join(_n(x) for x, _ in cells)}" y="{_n(y)}"{attrs}>{inner}'
+    return (f'<text x="{" ".join(_n(x) for x, _ in cells)}" y="{_n(y)}"{attrs}>'
             f'{_esc("".join(g for _, g in cells))}</text>')
 
 
 def streams(pid, x0, y0, x1, y1, lh, cw, fsz, cx, cy, rx, ry, seed=5, speed=(7.5, 15.0),
-            period=(58, 84), ramp_op=.55, op_range=(.5, 1.0), spinup=4.5, dark=1.2, fade=2.0):
+            period=(58, 84), ramp_op=.55, op_range=(.5, 1.0), spinup=3.0):
     """-> (defs, body). Rows fill [x0, x1) x [y0, y1); the mask is an ellipse centred
     at (cx, cy) with radii (rx, ry): opaque at its centre, clear at its rim.
-    spinup: seconds from rest to full speed; dark, fade: the field stays clear for
-    `dark` seconds, then fades in over `fade`."""
+    spinup: seconds from rest to full speed."""
     rnd = random.Random(seed)
     rows = int((y1 - y0) // lh)
     defs = [
@@ -83,12 +77,6 @@ def streams(pid, x0, y0, x1, y1, lh, cw, fsz, cx, cy, rx, ry, seed=5, speed=(7.5
         f'width="{_n(x1 - x0)}" height="{_n(y1 - y0)}" fill="url(#{pid}g)"/></mask>'
     ]
     body = []
-    hold = f"{dark / (dark + fade):.4f}".rstrip("0")
-
-    def fade_in(o):                 # clear, held through the busy start, then eased up to o
-        return (f'<animate attributeName="fill-opacity" values="0;0;{o}" keyTimes="0;{hold};1" '
-                f'calcMode="spline" keySplines="{LIN};{FADE}" dur="{_n(dark + fade)}s" fill="freeze"/>')
-
     vmin, vmax = speed
     lo, hi = op_range
     for r in range(rows):
@@ -114,9 +102,8 @@ def streams(pid, x0, y0, x1, y1, lh, cw, fsz, cx, cy, rx, ry, seed=5, speed=(7.5
         k0 = -(P + math.ceil(d0 / cw) + 1)                  # cover every offset in [0, d0 + span]
         cells = [(x0 + k * cw, s[k % P], kinds[k % P]) for k in range(k0, int((x1 - x0) / cw) + 2)]
         op = lo + (hi - lo) * (v - vmin) / (vmax - vmin)    # faster rows read as nearer
-        ot, orr = f"{op:.2f}", f"{op * ramp_op:.2f}"
-        tok = _text([(x, g) for x, g, k in cells if k == "t"], base, f' fill-opacity="{ot}"', fade_in(ot))
-        rmp = _text([(x, g) for x, g, k in cells if k == "r"], base, f' fill-opacity="{orr}"', fade_in(orr))
+        tok = _text([(x, g) for x, g, k in cells if k == "t"], base, f' fill-opacity="{op:.2f}"')
+        rmp = _text([(x, g) for x, g, k in cells if k == "r"], base, f' fill-opacity="{op * ramp_op:.2f}"')
         body.append(f'<g><animateTransform attributeName="transform" type="translate" '
                     f'values="0 0;{_n(d0)} 0" keyTimes="0;1" calcMode="spline" keySplines="{SPIN}" '
                     f'dur="{_n(spinup)}s" fill="freeze"/>'
