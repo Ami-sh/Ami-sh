@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""ami.sh — generates the profile README artwork (assets/*.svg) and README.md.
+"""ami.sh — generates the profile README artwork (assets/) and README.md.
 
-    pip install fonttools brotli
-    python3 scripts/build.py
+    pip install fonttools brotli playwright "pillow>=11.3"
+    python3 scripts/build.py              # --no-video: keep the rendered hero videos
 
 Design
   * The README is a live terminal. One window (title bar, traffic lights) runs a
@@ -10,20 +10,26 @@ Design
     output with a soft fade, a fresh prompt appears, it types `impact`, holds the
     finished screen, then types `clear` and starts over. Characters fade in as
     the caret glides and settles; the cursor blink breathes; every change eases.
-    Reduced-motion visitors get one run that rests on the finished screen (the
-    backdrop keeps drifting).
+    Reduced-motion visitors get one run that rests on the finished screen (in
+    the video, the backdrop eases to a stop a few seconds later).
   * Behind the right half, rows of backend / infra / agent tokens and '..::--++'
     ramps glide left to right, fastest mid-stream (faster rows are brighter):
-    born clear around the middle of the window, opaque by the right edge. They
-    drift slowly on purpose, and start from rest, easing up to speed while the
-    page is still busy loading: see flow.py for the frame-timing measurements.
+    born clear around the middle of the window, opaque by the right edge.
+  * The hero ships as a video, an animated AVIF filmed from this timeline by
+    render.py: browsers play it on the compositor, one frame per display refresh,
+    and it keeps playing while GitHub's page is busy, which stalled the SVG. Every
+    stream row moves an exact, even fraction of a pixel per frame (flow.py).
+    Chromium at desktop width gets the video; phones, Safari, Firefox and anything
+    without AVIF keep the SVG version (see build()).
   * Matte black and greys, one soft phosphor green for the prompt and cursor.
   * Type: Geist Mono + Geist Sans (SIL OFL, ../fonts), outlined to paths with
     real kerning by typeset.py, so every visitor sees exactly this typography.
-    The streams use the visitor's monospace font, pinned to an exact grid.
+    The streams are set on an exact grid, in Geist Mono in the video and in the
+    visitor's monospace font in the SVG.
   * Grid: 847px (GitHub's profile column at viewports >= 1280px), 12px gutters,
     % widths for side-by-side pieces. Viewports <= 1011px get compact art.
 """
+import base64
 import math
 import os
 import random
@@ -32,6 +38,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flow as FL  # noqa: E402
+import render as R  # noqa: E402
 import typeset as T  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -41,6 +48,8 @@ MW, M_CAP = 340, 400            # compact art: drawn width, max display width
 MQ = "(max-width: 1011px)"      # GitHub's README column is <= ~640px below 1012px
 PQ = "(max-width: 600px)"       # phones (link keys only)
 RM = "(prefers-reduced-motion: reduce)"
+SNIFF = ("(inverted-colors: none)", "(inverted-colors: inverted)",   # Safari (WebKit) only
+         "(min--moz-device-pixel-ratio: 0)")                          # Firefox (Gecko) only
 
 # ------------------------------------------------------------------ palette
 BG = "#0A0A0A"
@@ -139,9 +148,9 @@ GRAIN = ('<filter id="grain" x="0" y="0" width="100%" height="100%">'
 
 
 def panel(pid, w, h, r=RAD, glow=(.2, .05), grain=True):
-    """Matte panel: base, soft top-left light, grain, hairline border. The animated
-    hero skips the light and the grain: an image that animates is redrawn every
-    frame, and Safari paints gradients and filters on the CPU (~10 ms each)."""
+    """Matte panel: base, soft top-left light, grain, hairline border. The hero
+    skips the light and the grain: under moving text, texture makes every video
+    frame heavier, and Safari paints the SVG's gradients and filters on the CPU."""
     defs = f'<clipPath id="{pid}c"><rect width="{n(w)}" height="{n(h)}" rx="{r}"/></clipPath>'
     if glow:
         defs += (f'<radialGradient id="{pid}k" cx="{n(w * glow[0])}" cy="0" r="{n(max(w, h) * .8)}" '
@@ -163,9 +172,9 @@ def panel(pid, w, h, r=RAD, glow=(.2, .05), grain=True):
 # keyframe tracks (opacity, rise, caret x / y), and every change eases on its own
 # curve, so every in-between frame is drawn: characters fade in as the caret glides
 # and settles, lines fade up and land softly, the cursor blink breathes.
-# Moves are short and eased and fades carry the rest: browsers sample an animated
-# SVG on a ~60 Hz timer that drifts against the display, and an opacity change looks
-# the same however it is sampled.
+# render.py films it at 59.94 fps. In the SVG fallback, moves are short and eased and
+# fades carry the rest: browsers sample an animated SVG on a ~60 Hz timer that drifts
+# against the display, and an opacity change looks the same however it is sampled.
 #   loop: replays forever. The session ends by typing `clear`; the screen fades back
 #         to its first frame, so the seam is invisible.
 #   once: plays through and rests on the finished screen (prefers-reduced-motion).
@@ -371,12 +380,24 @@ def prompt_parts(cmd):
     return [(USER, ACC), (":", INK3), ("~", INK2), ("$ ", INK3), (cmd, INK)]
 
 
-TIMELINES = {}                  # (compact, mode) -> named moments, for tooling
+TIMELINES = {}                  # (compact, mode, video) -> named moments, for tooling
 HOLD = 15.0                     # loop: seconds the finished screen stays up before `clear`
+REST = 8.5                      # video, once: seconds on the finished screen before it ends
+SETTLE = 180                    # video, once: frames over which the streams ease to a stop
 BAND = 78                       # compact: height of the stream band under the last prompt
+SCALE, SCALE_COMPACT = 2.0, 2.5  # video pixels per unit: 2x for 847 wide; compact (340
+                                 # drawn, shown at 400) gets 2.5x, so its 4.8 grid is 12 px
+FONT_FACE = ("<style>@font-face{font-family:'Geist Mono';src:url(data:font/woff2;base64,"
+             + base64.b64encode(open(os.path.join(ROOT, "fonts", "geist-mono.woff2"), "rb").read()).decode()
+             + ")}</style>")
 
 
-def hero(compact=False, mode="loop"):
+def hero(compact=False, mode="loop", video=False, hold=HOLD):
+    """-> the SVG (video=False), or dict(svg, w, h, frames, mode, rows, scale, sharp,
+    calm): the frame source render.py films, with the frames where the terminal
+    prints (sharp) and where the streams start easing to rest (calm). The video's
+    loop is a whole number of keyframe segments (render.SEGMENT frames): the finished
+    screen holds a little longer."""
     if compact:
         w, bar, pad, tsize = MW, 30, 18, 10.5
         ps, ss, ls_, st_lead = 11, 20, 10.5, 26
@@ -470,7 +491,7 @@ def hero(compact=False, mode="loop"):
     sh.prompt(p3, x3, y)
     sh.mark("prompt3")
     if mode == "loop":
-        sh.idle(HOLD)
+        sh.idle(hold)
         sh.mark("type3")
         sh.type(keys("clear", x3, y, ps), x3, pstep, final=False)
         sh.mark("typed3")
@@ -478,30 +499,53 @@ def hero(compact=False, mode="loop"):
         sh.clear(x1, y1)
         D = sh.t
     else:
-        sh.idle(3.2)
+        sh.idle(REST if video else 3.2)
         D = sh.t + .05
+    if video:
+        frames = math.ceil(D / R.FRAME - 1e-9)
+        if mode == "loop":
+            frames = math.ceil(frames / R.SEGMENT) * R.SEGMENT
+            if abs(frames * R.FRAME - D) > 1e-9:          # hold until the loop fills its segments
+                return hero(compact, mode, video, hold + frames * R.FRAME - D)
+        else:
+            frames += 1                                   # the last one rests on the end
     sh.marks["D"] = round(D, 4)
-    TIMELINES[(compact, mode)] = sh.marks
+    TIMELINES[(compact, mode, video)] = sh.marks
     body.append(sh.render(mode, D, ps, (x3, y), defs))
     h = round(y + (22 + BAND if compact else 30))
 
     # ---- backdrop: ASCII streams glide left to right, born clear mid-window and
-    # growing opaque toward the right edge (slow enough that a timer hitch is < 1/4 px);
-    # they start from rest and ease up to speed while the page finishes loading
+    # growing opaque toward the right edge. Video: even sub-pixel steps per frame.
+    # SVG: slow enough that a timer hitch is < 1/4 px, starting from rest and easing up
+    # to speed while the page finishes loading.
     if compact:      # phones: a band of its own under the last prompt, clear of all text
         y0b, y1b = y + 16, h - 3
-        fd, fb = FL.streams("f", 0, y0b, w, y1b, 9.6, 4.8, 7.8,
-                            w + 24, (y0b + y1b) / 2, w + 24 - 104, (y1b - y0b) / 2 + 26,
-                            speed=(5.5, 11.0))
+        geo = ("f", 0, y0b, w, y1b, 9.6, 4.8, 7.8,
+               w + 24, (y0b + y1b) / 2, w + 24 - 104, (y1b - y0b) / 2 + 26)
+        speed = (5.5, 11.0)
     else:
-        fd, fb = FL.streams("f", 400, bar + 2, w, h - 2, 12.0, 6.0, 9.6,
-                            w + 34, bar + (h - bar) / 2, w + 34 - 452, (h - bar) / 2 + 70)
-    defs.append(fd)
+        geo = ("f", 400, bar + 2, w, h - 2, 12.0, 6.0, 9.6,
+               w + 34, bar + (h - bar) / 2, w + 34 - 452, (h - bar) / 2 + 70)
+        speed = (7.5, 15.0)
+    scale = SCALE_COMPACT if compact else SCALE
+    if video:
+        fd, fb, rows = FL.film(*geo, frames, mode, scale, SETTLE, speed=speed)
+        defs.append(FONT_FACE + fd)
+    else:
+        fd, fb = FL.streams(*geo, speed=speed)
+        defs.append(fd)
     art = f'<g clip-path="url(#wc)">{fb}</g>'
 
     cd, cb, edge = window_chrome(w, h, bar, f"{USER}: ~", tsize)
     defs.append(cd)
-    return svg(w, h, cb + art + "".join(body) + edge, "".join(defs), ALT)
+    art = svg(w, h, cb + art + "".join(body) + edge, "".join(defs), ALT)
+    if not video:
+        return art
+    m = sh.marks                    # sharp: the frames in which the terminal prints
+    sharp = (math.floor(m["type1"] / R.FRAME), math.ceil((m["prompt3"] + RISE_T) / R.FRAME))
+    return dict(svg=art, w=w, h=h + GAP, frames=frames, mode=mode, rows=rows,   # h: the canvas,
+                scale=scale, sharp=sharp,                                      # with its gutter
+                calm=frames - 1 - SETTLE if mode == "once" else None)          # settling from here
 
 
 # -------------------------------------------------------------------- cards
@@ -574,14 +618,33 @@ def pct(w):
 
 
 def build():
-    files = {}
+    """-> (files, heroes): text files to write, and the hero videos to render."""
+    files, heroes = {}, {}
     for compact, suffix in ((False, ""), (True, "-compact")):
-        files[f"assets/terminal{suffix}.svg"] = hero(compact, "loop")
-        files[f"assets/terminal{suffix}-once.svg"] = hero(compact, "once")
-    lines = [f'<picture><source media="{RM} and {MQ}" srcset="assets/terminal-compact-once.svg" width="{M_CAP}">'
-             f'<source media="{RM}" srcset="assets/terminal-once.svg">'
-             f'<source media="{MQ}" srcset="assets/terminal-compact.svg" width="{M_CAP}">'
-             f'<img src="assets/terminal.svg" width="{W}" align="top" alt={quoteattr(ALT)}></picture><br>']
+        for mode, tail in (("loop", ""), ("once", "-once")):
+            files[f"assets/terminal{suffix}{tail}.svg"] = hero(compact, mode)
+            if not compact:
+                heroes[f"assets/terminal{tail}.avif"] = hero(compact, mode, video=True)
+    # The video goes to Chromium at desktop width. Phones keep the SVG (Chromium decodes
+    # an AVIF on two threads, and there are reports of 60 fps alpha AVIF falling far
+    # behind on Android), and so do Safari and Firefox: measured in WebKit, Apple's
+    # decoder decodes every frame of an AVIF sequence from its keyframe (this one played
+    # at 3-15 fps), and Firefox is untested. Each knows a media feature Chromium does
+    # not (SNIFF), so a source that asks for it catches them first.
+    pic = []
+    for media, stem, width, video in ((f"{RM} and {MQ}", "terminal-compact-once", M_CAP, False),
+                                      (RM, "terminal-once", None, True), (MQ, "terminal-compact", M_CAP, False),
+                                      (None, "terminal", None, True)):
+        cond = f' media="{media}"' if media else ""
+        wd = f' width="{width}"' if width else ""
+        if video:
+            sniff = ", ".join(f"{media} and {f}" if media else f for f in SNIFF)
+            pic.append(f'<source media="{sniff}" srcset="assets/{stem}.svg"{wd}>')
+            pic.append(f'<source{cond} type="image/avif" srcset="assets/{stem}.avif"{wd}>')
+        if media:
+            pic.append(f'<source{cond} srcset="assets/{stem}.svg"{wd}>')
+    lines = ["<picture>" + "".join(pic)
+             + f'<img src="assets/terminal.svg" width="{W}" align="top" alt={quoteattr(ALT)}></picture><br>']
 
     row = []
     for i, c in enumerate(CARDS):
@@ -614,22 +677,32 @@ def build():
         "</p>",
         "",
     ])
-    return files
+    return files, heroes
 
 
 def main():
+    files, heroes = build()
     keep = set()
-    for rel, text in build().items():
+    for rel, text in files.items():
         path = os.path.join(ROOT, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
         keep.add(os.path.normpath(path))
         print(f"{rel:40s} {len(text.encode()) / 1024:6.1f} KB")
+    video = "--no-video" not in sys.argv
+    for rel, hv in heroes.items():
+        path = os.path.normpath(os.path.join(ROOT, rel))
+        keep.add(path)
+        if video:
+            R.render(hv["svg"], hv["w"], hv["h"], hv["frames"], hv["mode"], hv["rows"], hv["scale"], path,
+                     calm=hv["calm"], sharp=hv["sharp"])
+        elif not os.path.exists(path):
+            raise SystemExit(f"{rel} is missing: run without --no-video")
     adir = os.path.join(ROOT, "assets")
     for fn in sorted(os.listdir(adir)):
         p = os.path.normpath(os.path.join(adir, fn))
-        if fn.endswith(".svg") and p not in keep:
+        if fn.endswith((".svg", ".avif")) and p not in keep:
             os.remove(p)
             print(f"removed stale {fn}")
 
